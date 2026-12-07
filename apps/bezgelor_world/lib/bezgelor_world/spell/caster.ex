@@ -1400,7 +1400,24 @@ defmodule BezgelorWorld.Spell.Caster do
         # position and facing (NexusForever SelectTargets -> InitialiseTelegraphs);
         # a creature's were placed when its cast started.
         telegraphs =
-          Map.get(cast, :telegraphs) || telegraphs(spell4, unit, Map.get(cast, :ground_position))
+          case Map.get(cast, :pre_move_origin) do
+            %{position: origin_pos, yaw: origin_yaw} ->
+              traveled = Telegraph.distance(origin_pos, unit.position)
+
+              origin_unit =
+                unit
+                |> Map.put(:position, origin_pos)
+                |> Map.put(:yaw, origin_yaw)
+                |> Map.put(:rotation, {origin_yaw, 0.0, 0.0})
+
+              spell4
+              |> telegraphs(origin_unit, Map.get(cast, :ground_position))
+              |> Enum.map(&clamp_telegraph_to_traveled(&1, traveled))
+
+            nil ->
+              Map.get(cast, :telegraphs) ||
+                telegraphs(spell4, unit, Map.get(cast, :ground_position))
+          end
 
         # A multiphase spell's telegraphs, like its effects, belong to phases
         # (TelegraphDamage.phaseFlags: Static Wave's ring closing in a step per
@@ -1545,6 +1562,7 @@ defmodule BezgelorWorld.Spell.Caster do
               |> with_ground_position(cast, unit)
               |> with_drawn_telegraphs(cast, unit)
               |> with_origin_unit(cast)
+              |> with_pre_move_origin(spell4, unit, delay)
               |> then(&if(engaged?, do: Map.put(&1, :engaged, true), else: &1))
 
             if delay > 0 and delays_proxies?(unit) do
@@ -2457,6 +2475,7 @@ defmodule BezgelorWorld.Spell.Caster do
       step: 0,
       costs: Vital.scale_costs(Vital.costs(spell4), unit),
       telegraphs: if(start_telegraphs == [], do: nil, else: start_telegraphs),
+      pre_move_origin: Map.get(request, :pre_move_origin),
       # ClientSideInteraction casts (castMethod 5): waiting for the client's answer
       # until `csi_deadline` (the client's start answer moves it).
       csi: if(csi?, do: :waiting),
@@ -4860,6 +4879,43 @@ defmodule BezgelorWorld.Spell.Caster do
     do: Map.put_new(request, :origin_unit, origin)
 
   defp with_origin_unit(request, _cast), do: request
+
+  # A proxy scheduled *before* its parent spell's ForcedMove (Gate 34355's stun proxy
+  # 30436 at 140 ms vs ForcedMove at 200 ms) hits along the pre-move path. Because the
+  # client applies the dash immediately and updates unit.position before 140 ms elapses,
+  # snapshot the proxied spell's telegraphs at execution while leaving post-move landing
+  # proxies (Leap 43051's 43046 at 700 ms) to use the landing position.
+  defp with_pre_move_origin(request, spell4, unit, proxy_delay_ms) when proxy_delay_ms > 0 do
+    move_at =
+      spell4.id
+      |> Store.get_spell4_effects()
+      |> Enum.find_value(fn effect ->
+        if Map.get(effect, :effectType) == @effect_forced_move,
+          do: Map.get(effect, :delayTime) || 0
+      end)
+
+    if is_integer(move_at) and proxy_delay_ms < move_at do
+      Map.put(request, :pre_move_origin, %{position: unit.position, yaw: yaw(unit)})
+    else
+      request
+    end
+  end
+
+  defp with_pre_move_origin(request, _spell4, _unit, _proxy_delay_ms), do: request
+
+  # Clip a pre-move dash rectangle (damageShapeEnum 7) to the distance the caster
+  # actually traveled so blinking into a wall does not stun targets behind the wall.
+  defp clamp_telegraph_to_traveled(
+         %Telegraph{telegraph_damage: %{damageShapeEnum: 7} = td} = t,
+         traveled
+       ) do
+    z_off = (Map.get(td, :zPositionOffset) || 0) / 1
+    orig_len = (Map.get(td, :param02) || 0) / 1
+    clipped_len = max(0.0, min(orig_len, traveled - z_off))
+    %{t | telegraph_damage: Map.put(td, :param02, clipped_len)}
+  end
+
+  defp clamp_telegraph_to_traveled(t, _traveled), do: t
 
   defp telegraph_position(%BezgelorCore.Telegraph{} = t, unit) do
     %{
